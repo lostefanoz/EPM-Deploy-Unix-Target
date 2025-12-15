@@ -1,0 +1,9 @@
+# Sensitive inputs (do not commit)
+activation*.key
+servers.csv
+.env
+
+# Outputs
+logs/
+archive/
+*.enc
