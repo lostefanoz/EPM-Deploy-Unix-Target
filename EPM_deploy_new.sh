@@ -5,12 +5,15 @@ umask 077
 
 trap 'rc=$?; if [[ $rc -ne 0 ]]; then echo "[ERROR] Script aborted (exit code $rc)." >&2; fi' EXIT
 
-[[ -f ".env" ]] && source ".env"
+if [[ -f ".env" ]]; then
+    # shellcheck source=/dev/null
+    source ".env"
+fi
 
 RUN_ID=${RUN_ID:-$(date +%Y%m%d_%H%M%S)}
 
 SERVERS_FILE=${SERVERS_FILE:-servers.csv}
-REMOTE_USER=${REMOTE_USER:-user}
+REMOTE_USER=${REMOTE_USER:-epmuser}
 REMOTE_TMP=${REMOTE_TMP:-/tmp}
 LOG_DIR=${LOG_DIR:-logs}
 EPM_STATUS_CSV=${EPM_STATUS_CSV:-"$LOG_DIR/epm_status_report_${RUN_ID}.csv"}
@@ -37,6 +40,22 @@ SKIP_KERNEL=0
 CLEANUP_ONLY=0
 KEEP_ARTIFACTS=0
 ONLY_HOSTS=()
+PROMPT_USER=0
+USER_MODE_FROM_ARGS=0
+PROMPT_AUTH=0
+AUTH_SCOPE_FROM_ARGS=0
+AUTH_MODE=${AUTH_MODE:-password} # password|key
+AUTH_MODE_FROM_ARGS=0
+SSH_KEY_PATH=${SSH_KEY_PATH:-}
+HOSTKEY_CHECK=${HOSTKEY_CHECK:-accept-new} # accept-new|ask|no
+DISABLE_SSH_AGENT_USER_SET=0
+if [[ -n "${DISABLE_SSH_AGENT+x}" ]]; then
+    DISABLE_SSH_AGENT_USER_SET=1
+fi
+DISABLE_SSH_AGENT=${DISABLE_SSH_AGENT:-0} # 1 to force passphrase prompt (no ssh-agent)
+DISABLE_SSH_AGENT_FROM_ARGS=0
+SSH_MUX=${SSH_MUX:-1} # 1 to reuse per-host connection (prompts once per host)
+SSH_CONTROL_DIR=${SSH_CONTROL_DIR:-}
 
 usage() {
     cat <<'EOF'
@@ -45,6 +64,14 @@ Usage:
 
 Options:
   --dry-run            Do not change anything; only checks and reporting.
+  --user <username>    Remote SSH username (overrides REMOTE_USER).
+  --prompt-user        Prompt for remote SSH username (for each host).
+  --auth <mode>        SSH auth mode: password|key (default: password).
+  --prompt-auth        Prompt for SSH auth (password/key) for each host.
+  --ssh-key <path>     Private key path (used with auth=key).
+  --hostkey-check <m>  Host key policy: accept-new|ask|no (default: accept-new).
+  --no-agent           Disable ssh-agent usage (forces key passphrase prompt).
+  --use-agent          Allow ssh-agent usage (may avoid passphrase prompts).
   --only <host>        Run only for a specific host (repeatable).
   --skip-kernel        Skip enabling kernel mode.
   --cleanup-only       Only cleanup /tmp artifacts (controlled via markers).
@@ -58,12 +85,62 @@ Environment:
   REMOTE_EPM_DIR, REMOTE_ZIP_NAME
   COMPRESS_LOGS=1, ARCHIVE_DIR
   LOG_CHMOD=0|1, ENCRYPT_LOGS=0|1
+  HOSTKEY_CHECK=accept-new|ask|no
+  DISABLE_SSH_AGENT=0|1
+  SSH_MUX=0|1
+  SSH_CONTROL_DIR=/path/to/dir
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY_RUN=1; shift ;;
+        --user)
+            [[ $# -lt 2 ]] && { echo "ERROR: --user requires a username"; exit 1; }
+            REMOTE_USER="$2"
+            USER_MODE_FROM_ARGS=1
+            shift 2
+            ;;
+        --prompt-user) PROMPT_USER=1; USER_MODE_FROM_ARGS=1; shift ;;
+        --auth)
+            [[ $# -lt 2 ]] && { echo "ERROR: --auth requires a value: password|key"; exit 1; }
+            case "$2" in
+                password|key) AUTH_MODE="$2" ;;
+                *) echo "ERROR: Invalid --auth '$2' (expected: password|key)"; exit 1 ;;
+            esac
+            AUTH_MODE_FROM_ARGS=1
+            shift 2
+            ;;
+        --prompt-auth)
+            PROMPT_AUTH=1
+            AUTH_SCOPE_FROM_ARGS=1
+            shift
+            ;;
+        --ssh-key)
+            [[ $# -lt 2 ]] && { echo "ERROR: --ssh-key requires a path"; exit 1; }
+            SSH_KEY_PATH="$2"
+            AUTH_MODE="key"
+            AUTH_MODE_FROM_ARGS=1
+            shift 2
+            ;;
+        --hostkey-check)
+            [[ $# -lt 2 ]] && { echo "ERROR: --hostkey-check requires a value: accept-new|ask|no"; exit 1; }
+            case "$2" in
+                accept-new|ask|no) HOSTKEY_CHECK="$2" ;;
+                *) echo "ERROR: Invalid --hostkey-check '$2' (expected: accept-new|ask|no)"; exit 1 ;;
+            esac
+            shift 2
+            ;;
+        --no-agent)
+            DISABLE_SSH_AGENT=1
+            DISABLE_SSH_AGENT_FROM_ARGS=1
+            shift
+            ;;
+        --use-agent)
+            DISABLE_SSH_AGENT=0
+            DISABLE_SSH_AGENT_FROM_ARGS=1
+            shift
+            ;;
         --only)
             [[ $# -lt 2 ]] && { echo "ERROR: --only requires a host argument"; exit 1; }
             ONLY_HOSTS+=("$2")
@@ -77,7 +154,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-SSH_ARGS=(-o StrictHostKeyChecking=no -o ConnectTimeout=10 -o BatchMode=no)
+SSH_ARGS=(-o ConnectTimeout=10 -o BatchMode=no)
 if [[ -n "${SSH_OPTS:-}" ]]; then
     _old_ifs=$IFS
     IFS=' '
@@ -89,17 +166,166 @@ fi
 mkdir -p "$LOG_DIR"
 SSH_KNOWN_HOSTS=${SSH_KNOWN_HOSTS:-"$LOG_DIR/known_hosts_${RUN_ID}"}
 if [[ -z "${SSH_OPTS:-}" ]]; then
-    SSH_ARGS=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o ConnectTimeout=10 -o BatchMode=no)
+    case "$HOSTKEY_CHECK" in
+        accept-new)
+            SSH_ARGS+=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$SSH_KNOWN_HOSTS")
+            ;;
+        ask)
+            SSH_ARGS+=(-o StrictHostKeyChecking=ask -o UserKnownHostsFile="$SSH_KNOWN_HOSTS")
+            ;;
+        no)
+            SSH_ARGS+=(-o StrictHostKeyChecking=no)
+            ;;
+        *)
+            echo "ERROR: Invalid HOSTKEY_CHECK='$HOSTKEY_CHECK' (expected: accept-new|ask|no)" >&2
+            exit 1
+            ;;
+    esac
 fi
 touch "$SSH_KNOWN_HOSTS" 2>/dev/null || true
 if [[ "$LOG_CHMOD" == "1" ]] && command -v chmod >/dev/null 2>&1; then
     chmod 600 "$SSH_KNOWN_HOSTS" 2>/dev/null || true
 fi
 
+if [[ -z "${SSH_CONTROL_DIR:-}" ]]; then
+    SSH_CONTROL_DIR="$LOG_DIR/ssh_mux_${RUN_ID}"
+fi
+if [[ "$SSH_MUX" == "1" ]]; then
+    mkdir -p "$SSH_CONTROL_DIR" 2>/dev/null || true
+    if [[ "$LOG_CHMOD" == "1" ]] && command -v chmod >/dev/null 2>&1; then
+        chmod 700 "$SSH_CONTROL_DIR" 2>/dev/null || true
+    fi
+fi
+
 require_cmd() {
     for cmd in "$@"; do
         command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: Missing required command '$cmd'." >&2; exit 1; }
     done
+}
+
+read_from_tty_or_stdin() {
+    local prompt="$1"
+    local __outvar="$2"
+    local input=""
+
+    if [[ -r /dev/tty ]]; then
+        read -r -p "$prompt" input </dev/tty || input=""
+    else
+        read -r -p "$prompt" input || input=""
+    fi
+
+    input=${input//$'\r'/}
+    input=$(echo "$input" | xargs)
+    printf -v "$__outvar" '%s' "$input"
+}
+
+read_secret_from_tty_or_stdin() {
+    local prompt="$1"
+    local __outvar="$2"
+    local input=""
+
+    if [[ -r /dev/tty ]]; then
+        read -r -s -p "$prompt" input </dev/tty || input=""
+        echo "" >/dev/tty
+    else
+        read -r -s -p "$prompt" input || input=""
+        echo ""
+    fi
+
+    input=${input//$'\r'/}
+    printf -v "$__outvar" '%s' "$input"
+}
+
+choose_user_mode() {
+    local choice=""
+    echo ""
+    echo "==============================================="
+    echo "           SSH USERNAME MODE"
+    echo "==============================================="
+    echo "1) Use default user: $REMOTE_USER"
+    echo "2) Prompt for username for each host"
+    read_from_tty_or_stdin "Select [1-2] (default 1): " choice
+    case "$choice" in
+        2) PROMPT_USER=1 ;;
+        ""|1) PROMPT_USER=0 ;;
+        *) echo "WARN: invalid selection '$choice' -> defaulting to 1"; PROMPT_USER=0 ;;
+    esac
+    unset choice
+}
+
+choose_auth_mode() {
+    local choice=""
+    echo ""
+    echo "==============================================="
+    echo "             SSH AUTH MODE"
+    echo "==============================================="
+    echo "1) Password (sshpass, prompt per host)"
+    echo "2) SSH keys (publickey)"
+    read_from_tty_or_stdin "Select [1-2] (default 1): " choice
+    case "$choice" in
+        2) AUTH_MODE="key" ;;
+        ""|1) AUTH_MODE="password" ;;
+        *) echo "WARN: invalid selection '$choice' -> defaulting to 1"; AUTH_MODE="password" ;;
+    esac
+    unset choice
+
+    if [[ "$AUTH_MODE" == "key" && -z "${SSH_KEY_PATH:-}" ]]; then
+        local key_in=""
+        read_from_tty_or_stdin "Private key path (optional, press Enter to use defaults): " key_in
+        if [[ -n "${key_in:-}" ]]; then
+            SSH_KEY_PATH="$key_in"
+        fi
+        unset key_in
+    fi
+
+    if [[ "$AUTH_MODE" == "key" && "$DISABLE_SSH_AGENT_USER_SET" != "1" && "$DISABLE_SSH_AGENT_FROM_ARGS" != "1" ]]; then
+        local agent_choice=""
+        read_from_tty_or_stdin "Force passphrase prompt per host (disable ssh-agent)? [Y/n]: " agent_choice
+        case "${agent_choice,,}" in
+            n|no) DISABLE_SSH_AGENT=0 ;;
+            ""|y|yes) DISABLE_SSH_AGENT=1 ;;
+            *) echo "WARN: invalid selection '$agent_choice' -> defaulting to Y"; DISABLE_SSH_AGENT=1 ;;
+        esac
+        DISABLE_SSH_AGENT_USER_SET=1
+        unset agent_choice
+    fi
+}
+
+choose_auth_scope() {
+    local choice=""
+    echo ""
+    echo "==============================================="
+    echo "           SSH AUTH SCOPE"
+    echo "==============================================="
+    echo "1) Use selected auth mode for all hosts"
+    echo "2) Prompt for auth mode for each host"
+    read_from_tty_or_stdin "Select [1-2] (default 1): " choice
+    case "$choice" in
+        2) PROMPT_AUTH=1 ;;
+        ""|1) PROMPT_AUTH=0 ;;
+        *) echo "WARN: invalid selection '$choice' -> defaulting to 1"; PROMPT_AUTH=0 ;;
+    esac
+    unset choice
+}
+
+apply_auth_mode_to_ssh_args() {
+    if [[ "$AUTH_MODE" == "key" ]]; then
+        SSH_ARGS+=(
+            -o PreferredAuthentications=publickey
+            -o PasswordAuthentication=no
+            -o KbdInteractiveAuthentication=no
+        )
+        if [[ -n "${SSH_KEY_PATH:-}" ]]; then
+            SSH_ARGS+=(-i "$SSH_KEY_PATH" -o IdentitiesOnly=yes)
+        fi
+    fi
+
+    if [[ "${DISABLE_SSH_AGENT}" == "1" ]]; then
+        SSH_ARGS+=(
+            -o IdentityAgent=none
+            -o AddKeysToAgent=no
+        )
+    fi
 }
 
 cleanup_remote_artifacts() {
@@ -191,7 +417,7 @@ run_bg_with_progress() {
     local pid=$!
 
     if [[ -t 1 ]]; then
-        local spin='|/-\'
+        local spin=$'|/-\\'
         local i=0
         while kill -0 "$pid" 2>/dev/null; do
             local now elapsed size
@@ -304,10 +530,12 @@ touch "$MASTER_LOG"
 
 [[ ! -f "$SERVERS_FILE" ]] && { log_error "File $SERVERS_FILE not found."; exit 1; }
 
-require_cmd sshpass ssh scp grep
+require_cmd ssh scp grep
 
 declare -A REPORT
+# shellcheck disable=SC2034
 declare -A REPORT_DETAIL
+# shellcheck disable=SC2034
 declare -A REPORT_ERROR
 declare -A STATUS_EPMCLI_PRESENT
 declare -A STATUS_AGENT_RUNNING
@@ -330,11 +558,83 @@ log_banner
 
 echo "host,ssh,remote_hostname,os,os_id,os_version_id,os_major,kernel,epm_version,epmcli_present,agent_running,kernel_mode,source,detail,error_code,error_message,timestamp" >"$EPM_STATUS_CSV"
 
+if [[ "$USER_MODE_FROM_ARGS" != "1" ]]; then
+    if [[ -t 0 || -r /dev/tty ]]; then
+        choose_user_mode
+    fi
+fi
+
+if [[ "$AUTH_MODE_FROM_ARGS" != "1" ]]; then
+    if [[ -t 0 || -r /dev/tty ]]; then
+        choose_auth_mode
+    fi
+fi
+
+if [[ "$AUTH_SCOPE_FROM_ARGS" != "1" ]]; then
+    if [[ -t 0 || -r /dev/tty ]]; then
+        choose_auth_scope
+    fi
+fi
+
+if [[ "$AUTH_MODE" == "key" || "$PROMPT_AUTH" == "1" ]]; then
+    if [[ "$DISABLE_SSH_AGENT_USER_SET" != "1" && "$DISABLE_SSH_AGENT_FROM_ARGS" != "1" ]]; then
+        DISABLE_SSH_AGENT=1
+    fi
+fi
+
+if [[ "$PROMPT_AUTH" == "1" && "$DISABLE_SSH_AGENT_USER_SET" != "1" && "$DISABLE_SSH_AGENT_FROM_ARGS" != "1" ]]; then
+    if [[ -t 0 || -r /dev/tty ]]; then
+        _agent_choice=""
+        read_from_tty_or_stdin "When using SSH keys, force passphrase prompt per host (disable ssh-agent)? [Y/n]: " _agent_choice
+        case "${_agent_choice,,}" in
+            n|no) DISABLE_SSH_AGENT=0 ;;
+            ""|y|yes) DISABLE_SSH_AGENT=1 ;;
+            *) echo "WARN: invalid selection '$_agent_choice' -> defaulting to Y"; DISABLE_SSH_AGENT=1 ;;
+        esac
+        DISABLE_SSH_AGENT_USER_SET=1
+        unset _agent_choice
+    fi
+fi
+
+if [[ "$PROMPT_AUTH" != "1" && "$AUTH_MODE" == "password" ]]; then
+    require_cmd sshpass
+fi
+
 unset SSH_PASS
 
-while IFS=',' read -r HOST <&4 || [[ -n "$HOST" ]]; do
-    HOST=$(echo "$HOST" | tr -d '\r' | xargs)
-    [[ -z "$HOST" ]] && continue
+while IFS=',' read -r HOST_ENTRY _rest <&4 || [[ -n "${HOST_ENTRY:-}" ]]; do
+    HOST_ENTRY=$(echo "${HOST_ENTRY:-}" | tr -d '\r' | xargs)
+    [[ -z "$HOST_ENTRY" ]] && continue
+
+    HOST_REMOTE_USER="$REMOTE_USER"
+    HOST="$HOST_ENTRY"
+    if [[ "$HOST_ENTRY" == *"@"* ]]; then
+        HOST_REMOTE_USER="${HOST_ENTRY%@*}"
+        HOST="${HOST_ENTRY#*@}"
+    fi
+
+    if [[ "$PROMPT_USER" == "1" ]]; then
+        _input_user=""
+        read_from_tty_or_stdin "Remote SSH user for $HOST [$HOST_REMOTE_USER]: " _input_user
+        if [[ -n "${_input_user:-}" ]]; then
+            HOST_REMOTE_USER="$_input_user"
+        fi
+        unset _input_user
+    fi
+
+    HOST_AUTH_MODE="$AUTH_MODE"
+    if [[ "$PROMPT_AUTH" == "1" ]]; then
+        _input_auth=""
+        read_from_tty_or_stdin "SSH auth for $HOST [$HOST_AUTH_MODE] (password/key): " _input_auth
+        case "${_input_auth,,}" in
+            "" ) : ;;
+            p|pass|password) HOST_AUTH_MODE="password" ;;
+            k|key|pubkey|publickey) HOST_AUTH_MODE="key" ;;
+            *) echo "WARN: invalid SSH auth '$_input_auth' -> defaulting to $HOST_AUTH_MODE" ;;
+        esac
+        unset _input_auth
+    fi
+
     should_process_host "$HOST" || continue
 
     if [[ -z "${SEEN_HOST[$HOST]+x}" ]]; then
@@ -342,15 +642,52 @@ while IFS=',' read -r HOST <&4 || [[ -n "$HOST" ]]; do
         HOSTS_ORDER+=("$HOST")
     fi
 
-    read -r -s -p "Enter SSH password for user $REMOTE_USER on $HOST: " SSH_PASS
-    echo ""
-    SSH_PASS=${SSH_PASS//$'\r'/}
+    if [[ "$HOST_AUTH_MODE" == "password" ]]; then
+        if ! command -v sshpass >/dev/null 2>&1; then
+            log_error "Missing required command 'sshpass' (needed for password auth)."
+            REPORT["$HOST"]="FAIL - SSH"
+            REPORT_DETAIL["$HOST"]="sshpass_missing"
+            REPORT_ERROR["$HOST"]="sshpass_missing"
+            set_status_error "$HOST" "SSHPASS_MISSING" "sshpass is required for password auth"
+            STATUS_SOURCE["$HOST"]="ssh_check"
+            STATUS_TIMESTAMP["$HOST"]="$(timestamp)"
+            continue
+        fi
+        read_secret_from_tty_or_stdin "Enter SSH password for user $HOST_REMOTE_USER on $HOST: " SSH_PASS
+    else
+        unset SSH_PASS
+    fi
 
     HOST_START_TS=$(date +%s)
     LOG_FILE="$LOG_DIR/${RUN_ID}_${HOST}.log"
     touch "$LOG_FILE"
     if [[ "$LOG_CHMOD" == "1" ]] && command -v chmod >/dev/null 2>&1; then
         chmod 600 "$LOG_FILE" "$MASTER_LOG" "$EPM_STATUS_CSV" 2>/dev/null || true
+    fi
+
+    HOST_SSH_ARGS=("${SSH_ARGS[@]}")
+    if [[ "$HOST_AUTH_MODE" == "key" ]]; then
+        HOST_SSH_ARGS+=(
+            -o PreferredAuthentications=publickey
+            -o PasswordAuthentication=no
+            -o KbdInteractiveAuthentication=no
+        )
+        if [[ -n "${SSH_KEY_PATH:-}" ]]; then
+            HOST_SSH_ARGS+=(-i "$SSH_KEY_PATH" -o IdentitiesOnly=yes)
+        fi
+        if [[ "${DISABLE_SSH_AGENT}" == "1" ]]; then
+            HOST_SSH_ARGS+=(
+                -o IdentityAgent=none
+                -o AddKeysToAgent=no
+            )
+        fi
+        if [[ "$SSH_MUX" == "1" ]]; then
+            HOST_SSH_ARGS+=(
+                -o ControlMaster=auto
+                -o ControlPersist=300
+                -o ControlPath="$SSH_CONTROL_DIR/%C"
+            )
+        fi
     fi
 
     echo "-----------------------------------------------"
@@ -360,16 +697,25 @@ while IFS=',' read -r HOST <&4 || [[ -n "$HOST" ]]; do
     log_info "Host processing started"
 
     run_remote() {
-        sshpass -p "$SSH_PASS" ssh "${SSH_ARGS[@]}" "$REMOTE_USER@$HOST" "$@" </dev/null
+        if [[ "$HOST_AUTH_MODE" == "password" ]]; then
+            sshpass -p "$SSH_PASS" ssh "${HOST_SSH_ARGS[@]}" "$HOST_REMOTE_USER@$HOST" "$@" </dev/null
+        else
+            # shellcheck disable=SC2029
+            ssh "${HOST_SSH_ARGS[@]}" "$HOST_REMOTE_USER@$HOST" "$@" </dev/null
+        fi
     }
 
     run_remote_script() {
-        sshpass -p "$SSH_PASS" ssh "${SSH_ARGS[@]}" "$REMOTE_USER@$HOST" bash -s -- "$@"
+        if [[ "$HOST_AUTH_MODE" == "password" ]]; then
+            sshpass -p "$SSH_PASS" ssh "${HOST_SSH_ARGS[@]}" "$HOST_REMOTE_USER@$HOST" bash -s -- "$@"
+        else
+            ssh "${HOST_SSH_ARGS[@]}" "$HOST_REMOTE_USER@$HOST" bash -s -- "$@"
+        fi
     }
 
     step_begin "[1/11] SSH connectivity check"
-    log_info "Target: ${REMOTE_USER}@${HOST}"
-    log_info "SSH options: ${SSH_ARGS[*]}"
+    log_info "Target: ${HOST_REMOTE_USER}@${HOST}"
+    log_info "SSH options: ${HOST_SSH_ARGS[*]}"
     set +e
     SSH_CHECK_OUTPUT=$(run_remote "echo SSH_OK" 2>&1)
     SSH_CHECK_STATUS=$?
@@ -377,8 +723,8 @@ while IFS=',' read -r HOST <&4 || [[ -n "$HOST" ]]; do
     step_end "[1/11] SSH connectivity check" "$SSH_CHECK_STATUS"
     {
         echo "=== SSH CHECK ==="
-        echo "Target: ${REMOTE_USER}@${HOST}"
-        echo "SSH options: ${SSH_ARGS[*]}"
+        echo "Target: ${HOST_REMOTE_USER}@${HOST}"
+        echo "SSH options: ${HOST_SSH_ARGS[*]}"
         echo "$SSH_CHECK_OUTPUT"
         echo "SSH CHECK exit code: $SSH_CHECK_STATUS"
     } >>"$LOG_FILE"
@@ -715,15 +1061,21 @@ EOF
     fi
 
     step_begin "[5/11] Copying package"
-    if ! sshpass -p "$SSH_PASS" scp "${SSH_ARGS[@]}" "$HOST_LOCAL_ZIP" "$REMOTE_USER@$HOST:$REMOTE_TMP/$REMOTE_ZIP_NAME" >>"$LOG_FILE" 2>&1 </dev/null; then
+    SCP_PREFIX=()
+    if [[ "$HOST_AUTH_MODE" == "password" ]]; then
+        SCP_PREFIX=(sshpass -p "$SSH_PASS")
+    fi
+    if ! "${SCP_PREFIX[@]}" scp "${HOST_SSH_ARGS[@]}" "$HOST_LOCAL_ZIP" "$HOST_REMOTE_USER@$HOST:$REMOTE_TMP/$REMOTE_ZIP_NAME" >>"$LOG_FILE" 2>&1 </dev/null; then
         REPORT["$HOST"]="FAIL - SCP"
         REPORT_DETAIL["$HOST"]="scp_failed"
         REPORT_ERROR["$HOST"]="scp_failed"
         set_status_error "$HOST" "SCP_FAILED" ""
         cleanup_remote_artifacts "$LOG_FILE"
         unset SSH_PASS
+        unset SCP_PREFIX
         continue
     fi
+    unset SCP_PREFIX
     step_end "[5/11] Copying package" 0
     run_remote "echo \"$REMOTE_TMP/$REMOTE_ZIP_NAME\" > \"$REMOTE_TMP/.epm_zip_marker\"" >>"$LOG_FILE" 2>&1 || true
 
@@ -895,6 +1247,9 @@ EOF
     fi
 
     cleanup_remote_artifacts "$LOG_FILE"
+    if [[ "$HOST_AUTH_MODE" == "key" && "$SSH_MUX" == "1" ]]; then
+        ssh "${HOST_SSH_ARGS[@]}" -O exit "$HOST_REMOTE_USER@$HOST" </dev/null >/dev/null 2>&1 || true
+    fi
     HOST_END_TS=$(date +%s)
     log_info "Host processing completed in $((HOST_END_TS - HOST_START_TS))s (result: ${REPORT[$HOST]})"
     unset SSH_PASS
